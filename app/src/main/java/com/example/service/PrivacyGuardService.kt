@@ -30,6 +30,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.Process
 import android.util.DisplayMetrics
 import android.util.Log
@@ -117,10 +118,12 @@ class PrivacyGuardService : Service() {
     private var lastNsfwScoreCached = 0f
     private var lastNsfwActive = false
     private var lastNsfwCheckMs = 0L
+    private var lastNsfwBottomSig: IntArray? = null
     private var frameCounter = 0L
     private var captureWidth = 0
     private var captureHeight = 0
     private var captureDensityDpi = 0
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -165,7 +168,8 @@ class PrivacyGuardService : Service() {
         overlayController = BlurOverlayController(
             context = this,
             onTogglePause = { togglePause() },
-            onStopRequested = { stopGuardAndSelf() }
+            onStopRequested = { stopGuardAndSelf() },
+            onForceRescan = { forceRescanNow() }
         )
 
         val app = application as VeilShieldApp
@@ -205,16 +209,35 @@ class PrivacyGuardService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Keep foreground protection & overlay alive when user clears app from Recents.
-        // Guard only stops when user explicitly taps Stop inside the app or notification.
+        // Reinforce foreground priority when user clears app from Recents.
         super.onTaskRemoved(rootIntent)
         if (mediaProjection != null) {
-            refreshNotification()
+            try {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification(),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    } else 0
+                )
+            } catch (_: Throwable) {
+                refreshNotification()
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            // Android 14+ cannot cold-restart mediaProjection without a fresh permission token.
+            if (mediaProjection == null) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            refreshNotification()
+            return START_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 stopGuardAndSelf()
                 return START_NOT_STICKY
@@ -238,11 +261,49 @@ class PrivacyGuardService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                acquireGuardWakeLock()
                 startProjectionForeground(resultCode, data)
                 return START_STICKY
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun acquireGuardWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KahfBlurShield::GuardLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld != true) {
+                wakeLock?.acquire(12 * 60 * 60 * 1000L) // up to 12 hours while guarding
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseGuardWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+    }
+
+    private fun forceRescanNow() {
+        lastNsfwActive = false
+        lastNsfwCheckMs = 0L
+        lastNsfwBottomSig = null
+        lastActiveTargets = emptyList()
+        lastScreenSignature = null
+        overlayController.setTemporarilyHidden(true)
+        overlayController.clearTargets()
+        serviceScope.launch {
+            delay(80L)
+            overlayController.setTemporarilyHidden(false)
+        }
     }
 
     private fun startProjectionForeground(resultCode: Int, data: Intent) {
@@ -631,11 +692,7 @@ class PrivacyGuardService : Service() {
         val now = System.currentTimeMillis()
         if (isPaused || isProcessingFrame || (now - lastProcessedMs) < currentSettings.scanIntervalMs) {
             image.close()
-            // Hold last boxes briefly for smooth UX up to 900ms
-            if (!isPaused && lastActiveTargets.isNotEmpty() && (now - lastDetectionTimestampMs) > 950L) {
-                lastActiveTargets = emptyList()
-                overlayController.clearTargets()
-            }
+            // NEVER drop active blur masks just because a frame was throttled!
             return
         }
 
@@ -663,31 +720,33 @@ class PrivacyGuardService : Service() {
 
         serviceScope.launch {
             try {
-                // Prevent self-blinding loop when our own NSFW veil covers the whole screen:
-                // hold steadily for 1.2s, then briefly hide to probe the real screen underneath.
+                // Keep NSFW Full Shield locked continuously while user stays on the nude photo/video.
+                // Detect scrolling via the translucent bottom strip (no flashing every second!).
                 if (lastNsfwActive) {
-                    val elapsed = System.currentTimeMillis() - lastNsfwCheckMs
-                    if (elapsed < 1200L) {
+                    val bottomSig = sampleBottomStripSignature(bitmap)
+                    val bottomScrolled = isScreenChanged(bottomSig, lastNsfwBottomSig, threshold = 10f)
+                    if (!bottomScrolled) {
+                        lastNsfwBottomSig = bottomSig
                         return@launch
                     }
+                    // User scrolled past the NSFW screen -> briefly hide to scan fresh screen underneath
                     overlayController.setTemporarilyHidden(true)
-                    delay(65L)
+                    delay(70L)
                     lastNsfwActive = false
                     lastNsfwCheckMs = 0L
+                    lastNsfwBottomSig = null
                     lastScreenSignature = null
                     return@launch
                 }
 
                 val sig = sampleBorderSignature(bitmap, lastActiveTargets)
-                val screenMoved = isScreenChanged(sig, lastScreenSignature)
+                val screenMoved = isScreenChanged(sig, lastScreenSignature, threshold = 14f)
                 if (screenMoved && lastActiveTargets.isNotEmpty()) {
-                    // User scrolled or switched app — drop stale boxes right away so tracking never lags!
+                    // User scrolled or switched app -> clear stale boxes and scan fresh screen right away
                     lastActiveTargets = emptyList()
                     overlayController.clearTargets()
-                } else if (!screenMoved && lastActiveTargets.isNotEmpty() &&
-                    (System.currentTimeMillis() - lastDetectionTimestampMs) < 1600L
-                ) {
-                    // Screen hasn't moved and our own blur mask covers the face — keep mask locked cleanly
+                } else if (!screenMoved && lastActiveTargets.isNotEmpty()) {
+                    // Keep female/body blur LOCKED continuously as long as user stays on this screen!
                     return@launch
                 }
                 lastScreenSignature = sig
@@ -711,6 +770,11 @@ class PrivacyGuardService : Service() {
                 if (result.nsfwTriggered || blurredTargets.isNotEmpty()) {
                     lastActiveTargets = blurredTargets
                     lastDetectionTimestampMs = System.currentTimeMillis()
+                    if (result.nsfwTriggered) {
+                        lastNsfwBottomSig = sampleBottomStripSignature(bitmap)
+                    } else {
+                        lastNsfwBottomSig = null
+                    }
                     overlayController.updateTargets(
                         targets = blurredTargets,
                         style = snapshotSettings.blurStyle,
@@ -721,7 +785,7 @@ class PrivacyGuardService : Service() {
                         nsfwShieldActive = result.nsfwTriggered,
                         nsfwScore = result.nsfwScore
                     )
-                } else if (screenMoved || (System.currentTimeMillis() - lastDetectionTimestampMs) > 1600L) {
+                } else if (screenMoved) {
                     lastActiveTargets = emptyList()
                     overlayController.clearTargets()
                 }
@@ -807,8 +871,27 @@ class PrivacyGuardService : Service() {
         return out
     }
 
-    private fun isScreenChanged(current: IntArray, previous: IntArray?): Boolean {
-        if (previous == null || previous.size != current.size) return true
+    private fun sampleBottomStripSignature(bitmap: Bitmap): IntArray {
+        val cols = 6
+        val rows = 2
+        val out = IntArray(cols * rows)
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 4 || h <= 4) return out
+        var idx = 0
+        for (r in 0 until rows) {
+            val py = ((0.88f + r * 0.06f) * h).toInt().coerceIn(0, h - 1)
+            for (c in 0 until cols) {
+                val px = (((c + 0.5f) / cols) * w).toInt().coerceIn(0, w - 1)
+                val color = bitmap.getPixel(px, py)
+                out[idx++] = ((color shr 16 and 0xFF) * 3 + (color shr 8 and 0xFF) * 6 + (color and 0xFF)) / 10
+            }
+        }
+        return out
+    }
+
+    private fun isScreenChanged(current: IntArray, previous: IntArray?, threshold: Float = 14f): Boolean {
+        if (previous == null || previous.size != current.size) return false
         var comparable = 0
         var totalDiff = 0
         for (i in current.indices) {
@@ -818,7 +901,7 @@ class PrivacyGuardService : Service() {
             }
         }
         if (comparable < 4) return false
-        return (totalDiff.toFloat() / comparable.toFloat()) > 16f
+        return (totalDiff.toFloat() / comparable.toFloat()) > threshold
     }
 
     private fun imageToBitmap(image: android.media.Image): Bitmap {
@@ -870,6 +953,7 @@ class PrivacyGuardService : Service() {
     }
 
     private fun stopGuardAndSelf() {
+        releaseGuardWakeLock()
         stopVoiceGuardLoop()
         try {
             overlayController.hideAll()
@@ -921,10 +1005,14 @@ class PrivacyGuardService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Kahf Blur Shield Protection",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Ongoing offline real-time privacy blur shield"
+                description = "Persistent offline real-time privacy blur shield"
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
@@ -960,19 +1048,24 @@ class PrivacyGuardService : Service() {
             .setContentText(
                 when {
                     isPaused -> "Tap Resume to continue real-time blur protection."
-                    isVoiceMuted -> "Female voice detected — media audio muted/ducked."
-                    else -> "On-device AI monitoring screen in real time."
+                    isVoiceMuted -> "Female voice detected — media audio silenced."
+                    else -> "On-device AI protecting screen continuously."
                 }
             )
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setAutoCancel(false)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(0, if (isPaused) "Resume" else "Pause", pauseIntent)
             .addAction(0, "Stop", stopIntent)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
     }
 
     override fun onDestroy() {
+        releaseGuardWakeLock()
         stopVoiceGuardLoop()
         try {
             unregisterReceiver(screenReceiver)
@@ -988,7 +1081,7 @@ class PrivacyGuardService : Service() {
 
     companion object {
         private const val TAG = "PrivacyGuardService"
-        private const val CHANNEL_ID = "veilshield_guard_channel"
+        private const val CHANNEL_ID = "veilshield_guard_channel_v2"
         private const val NOTIFICATION_ID = 4201
         private const val VOICE_SAMPLE_RATE = 16000
         private const val VOICE_FRAME_SIZE = 1024

@@ -179,15 +179,15 @@ object BitmapBlurProcessor {
         when (style) {
             BlurStyle.FROSTED -> {
                 val crop = Bitmap.createBitmap(source, left, top, regionW, regionH)
-                val factor = (12f + intensity.coerceIn(0.2f, 1f) * 32f).toInt().coerceAtLeast(8)
-                val smallW = (regionW / factor).coerceIn(3, 40)
-                val smallH = (regionH / factor).coerceIn(3, 40)
+                val factor = (26f + intensity.coerceIn(0.2f, 1f) * 44f).toInt().coerceAtLeast(18)
+                val smallW = (regionW / factor).coerceIn(2, 14)
+                val smallH = (regionH / factor).coerceIn(2, 14)
                 val down = Bitmap.createScaledBitmap(crop, smallW, smallH, true)
                 val smooth = Bitmap.createScaledBitmap(down, regionW, regionH, true)
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                 canvas.drawBitmap(smooth, left.toFloat(), top.toFloat(), paint)
 
-                paint.color = Color.argb((84 + (intensity * 100)).toInt().coerceIn(0, 210), r, g, b)
+                paint.color = Color.argb((175 + (intensity * 65)).toInt().coerceIn(170, 242), r, g, b)
                 canvas.drawRect(bounds, paint)
                 crop.recycle()
                 down.recycle()
@@ -196,15 +196,14 @@ object BitmapBlurProcessor {
 
             BlurStyle.MOSAIC -> {
                 val crop = Bitmap.createBitmap(source, left, top, regionW, regionH)
-                val cellFactor = (16f + intensity.coerceIn(0.2f, 1f) * 24f).toInt().coerceAtLeast(8)
-                val cols = (regionW / cellFactor).coerceIn(4, 18)
-                val rows = (regionH / cellFactor).coerceIn(4, 18)
+                val cellFactor = (28f + intensity.coerceIn(0.2f, 1f) * 38f).toInt().coerceAtLeast(20)
+                val cols = (regionW / cellFactor).coerceIn(3, 9)
+                val rows = (regionH / cellFactor).coerceIn(3, 9)
                 val tiny = Bitmap.createScaledBitmap(crop, cols, rows, false)
                 val mosaic = Bitmap.createScaledBitmap(tiny, regionW, regionH, false)
                 val paint = Paint().apply { isFilterBitmap = false }
                 canvas.drawBitmap(mosaic, left.toFloat(), top.toFloat(), paint)
-                // Subtle color tint over mosaic
-                paint.color = Color.argb((42 + intensity * 65).toInt().coerceIn(0, 120), r, g, b)
+                paint.color = Color.argb((90 + intensity * 85).toInt().coerceIn(80, 175), r, g, b)
                 canvas.drawRect(bounds, paint)
                 crop.recycle()
                 tiny.recycle()
@@ -227,13 +226,13 @@ object BitmapBlurProcessor {
 
             BlurStyle.DARK_VEIL -> {
                 val crop = Bitmap.createBitmap(source, left, top, regionW, regionH)
-                val smallW = (regionW / 24).coerceIn(3, 28)
-                val smallH = (regionH / 24).coerceIn(3, 28)
+                val smallW = (regionW / 44).coerceIn(2, 12)
+                val smallH = (regionH / 44).coerceIn(2, 12)
                 val down = Bitmap.createScaledBitmap(crop, smallW, smallH, true)
                 val blurred = Bitmap.createScaledBitmap(down, regionW, regionH, true)
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                 canvas.drawBitmap(blurred, left.toFloat(), top.toFloat(), paint)
-                paint.color = Color.argb((178 + intensity * 68).toInt().coerceIn(155, 245), r / 2, g / 2, b / 2)
+                paint.color = Color.argb((218 + intensity * 35).toInt().coerceIn(210, 252), r / 3, g / 3, b / 3)
                 canvas.drawRect(bounds, paint)
                 crop.recycle()
                 down.recycle()
