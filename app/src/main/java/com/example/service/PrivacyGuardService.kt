@@ -113,6 +113,14 @@ class PrivacyGuardService : Service() {
     private var totalLatencyAccum = 0L
     private var lastActiveTargets: List<DetectedTarget> = emptyList()
     private var lastDetectionTimestampMs = 0L
+    private var lastScreenSignature: IntArray? = null
+    private var lastNsfwScoreCached = 0f
+    private var lastNsfwActive = false
+    private var lastNsfwCheckMs = 0L
+    private var frameCounter = 0L
+    private var captureWidth = 0
+    private var captureHeight = 0
+    private var captureDensityDpi = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -271,15 +279,16 @@ class PrivacyGuardService : Service() {
         projection.registerCallback(projectionCallback, null)
 
         val metrics = getCaptureMetrics()
-        // Downscale capture resolution for ultra-fast (< 200ms) offline ML inference while keeping accurate normalized coords
-        val scale = 0.5f
-        val capW = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
-        val capH = (metrics.heightPixels * scale).toInt().coerceAtLeast(640)
+        // Downscale capture resolution for ultra-fast offline ML inference while keeping accurate normalized coords
+        val scale = 0.45f
+        captureWidth = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
+        captureHeight = (metrics.heightPixels * scale).toInt().coerceAtLeast(540)
+        captureDensityDpi = metrics.densityDpi
 
         captureThread = HandlerThread("VeilShieldCapture").apply { start() }
         captureHandler = Handler(captureThread!!.looper)
 
-        imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2).apply {
+        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ reader ->
                 handleIncomingFrame(reader)
             }, captureHandler)
@@ -287,9 +296,9 @@ class PrivacyGuardService : Service() {
 
         virtualDisplay = projection.createVirtualDisplay(
             "VeilShieldVirtualDisplay",
-            capW,
-            capH,
-            metrics.densityDpi,
+            captureWidth,
+            captureHeight,
+            captureDensityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface,
             null,
@@ -299,6 +308,10 @@ class PrivacyGuardService : Service() {
         overlayController.show(currentSettings.showFloatingPill)
         isPaused = false
         totalLatencyAccum = 0L
+        frameCounter = 0L
+        lastScreenSignature = null
+        lastNsfwActive = false
+        lastNsfwScoreCached = 0f
         ShieldRuntimeState.update {
             LiveTelemetry(
                 status = ShieldStatus.ACTIVE,
@@ -307,6 +320,40 @@ class PrivacyGuardService : Service() {
             )
         }
         syncVoiceGuardState()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        resizeVirtualDisplayIfNeeded()
+    }
+
+    private fun resizeVirtualDisplayIfNeeded() {
+        val display = virtualDisplay ?: return
+        val metrics = getCaptureMetrics()
+        val scale = 0.45f
+        val newW = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
+        val newH = (metrics.heightPixels * scale).toInt().coerceAtLeast(540)
+        if (newW == captureWidth && newH == captureHeight) return
+        try {
+            captureWidth = newW
+            captureHeight = newH
+            captureDensityDpi = metrics.densityDpi
+            val oldReader = imageReader
+            val newReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2).apply {
+                setOnImageAvailableListener({ reader ->
+                    handleIncomingFrame(reader)
+                }, captureHandler)
+            }
+            imageReader = newReader
+            display.resize(newW, newH, captureDensityDpi)
+            display.surface = newReader.surface
+            oldReader?.close()
+            lastActiveTargets = emptyList()
+            lastScreenSignature = null
+            overlayController.clearTargets()
+        } catch (t: Throwable) {
+            Log.w(TAG, "resizeVirtualDisplay failed: ${t.message}")
+        }
     }
 
     private fun syncVoiceGuardState() {
@@ -609,14 +656,57 @@ class PrivacyGuardService : Service() {
         }
 
         val snapshotSettings = currentSettings
+        frameCounter++
+        val shouldCheckNsfw = snapshotSettings.nsfwBlurEnabled &&
+            !lastNsfwActive &&
+            ((now - lastNsfwCheckMs) >= 650L || (frameCounter % 2L == 1L))
+
         serviceScope.launch {
             try {
+                // Prevent self-blinding loop when our own NSFW veil covers the whole screen:
+                // hold steadily for 1.2s, then briefly hide to probe the real screen underneath.
+                if (lastNsfwActive) {
+                    val elapsed = System.currentTimeMillis() - lastNsfwCheckMs
+                    if (elapsed < 1200L) {
+                        return@launch
+                    }
+                    overlayController.setTemporarilyHidden(true)
+                    delay(65L)
+                    lastNsfwActive = false
+                    lastNsfwCheckMs = 0L
+                    lastScreenSignature = null
+                    return@launch
+                }
+
+                val sig = sampleBorderSignature(bitmap, lastActiveTargets)
+                val screenMoved = isScreenChanged(sig, lastScreenSignature)
+                if (screenMoved && lastActiveTargets.isNotEmpty()) {
+                    // User scrolled or switched app — drop stale boxes right away so tracking never lags!
+                    lastActiveTargets = emptyList()
+                    overlayController.clearTargets()
+                } else if (!screenMoved && lastActiveTargets.isNotEmpty() &&
+                    (System.currentTimeMillis() - lastDetectionTimestampMs) < 1600L
+                ) {
+                    // Screen hasn't moved and our own blur mask covers the face — keep mask locked cleanly
+                    return@launch
+                }
+                lastScreenSignature = sig
+
                 val result = aiEngine.analyzeBitmap(
                     bitmap = bitmap,
                     settings = snapshotSettings,
-                    normalizedCoords = true
+                    normalizedCoords = true,
+                    runNsfw = shouldCheckNsfw,
+                    previousNsfwScore = lastNsfwScoreCached
                 )
+                overlayController.setTemporarilyHidden(false)
+                if (shouldCheckNsfw) {
+                    lastNsfwScoreCached = result.nsfwScore
+                    lastNsfwCheckMs = System.currentTimeMillis()
+                }
+
                 val blurredTargets = result.targets.filter { it.shouldBlur }
+                lastNsfwActive = result.nsfwTriggered
 
                 if (result.nsfwTriggered || blurredTargets.isNotEmpty()) {
                     lastActiveTargets = blurredTargets
@@ -631,7 +721,7 @@ class PrivacyGuardService : Service() {
                         nsfwShieldActive = result.nsfwTriggered,
                         nsfwScore = result.nsfwScore
                     )
-                } else if (System.currentTimeMillis() - lastDetectionTimestampMs > 850L) {
+                } else if (screenMoved || (System.currentTimeMillis() - lastDetectionTimestampMs) > 1600L) {
                     lastActiveTargets = emptyList()
                     overlayController.clearTargets()
                 }
@@ -676,6 +766,7 @@ class PrivacyGuardService : Service() {
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Frame processing failed", t)
+                overlayController.setTemporarilyHidden(false)
             } finally {
                 bitmap.recycle()
                 isProcessingFrame = false
@@ -683,9 +774,57 @@ class PrivacyGuardService : Service() {
         }
     }
 
+    /**
+     * Samples luminance points outside blurred target rectangles to detect real scrolling / app switches
+     * without being fooled by our own drawn blur overlay!
+     */
+    private fun sampleBorderSignature(bitmap: Bitmap, masks: List<DetectedTarget>): IntArray {
+        val cols = 6
+        val rows = 8
+        val out = IntArray(cols * rows) { -1 }
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 4 || h <= 4) return out
+        var idx = 0
+        for (r in 0 until rows) {
+            val ny = (r + 0.5f) / rows
+            val py = (ny * h).toInt().coerceIn(0, h - 1)
+            for (c in 0 until cols) {
+                val nx = (c + 0.5f) / cols
+                val covered = masks.any {
+                    it.normalized &&
+                        nx >= it.shieldBounds.left && nx <= it.shieldBounds.right &&
+                        ny >= it.shieldBounds.top && ny <= it.shieldBounds.bottom
+                }
+                if (!covered) {
+                    val px = (nx * w).toInt().coerceIn(0, w - 1)
+                    val color = bitmap.getPixel(px, py)
+                    out[idx] = ((color shr 16 and 0xFF) * 3 + (color shr 8 and 0xFF) * 6 + (color and 0xFF)) / 10
+                }
+                idx++
+            }
+        }
+        return out
+    }
+
+    private fun isScreenChanged(current: IntArray, previous: IntArray?): Boolean {
+        if (previous == null || previous.size != current.size) return true
+        var comparable = 0
+        var totalDiff = 0
+        for (i in current.indices) {
+            if (current[i] >= 0 && previous[i] >= 0) {
+                totalDiff += kotlin.math.abs(current[i] - previous[i])
+                comparable++
+            }
+        }
+        if (comparable < 4) return false
+        return (totalDiff.toFloat() / comparable.toFloat()) > 16f
+    }
+
     private fun imageToBitmap(image: android.media.Image): Bitmap {
         val plane = image.planes[0]
         val buffer = plane.buffer
+        buffer.rewind()
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * image.width

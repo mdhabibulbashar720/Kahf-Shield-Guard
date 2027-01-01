@@ -63,7 +63,7 @@ class OnDeviceAiEngine(private val context: Context) {
     private val faceDetector: FaceDetector = FaceDetection.getClient(detectorOptions)
 
     private val poseOptions = PoseDetectorOptions.Builder()
-        .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
+        .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
         .build()
 
     private val poseDetector: PoseDetector = PoseDetection.getClient(poseOptions)
@@ -78,6 +78,14 @@ class OnDeviceAiEngine(private val context: Context) {
     private var customInputSize: Int = 128
     private var customChannels: Int = 3
     private var customOutputClasses: Int = 2
+
+    // Reusable tensor buffers to eliminate GC churn during real-time tracking
+    private val genderBuffer: ByteBuffer = ByteBuffer.allocateDirect(4 * UTK_INPUT_SIZE * UTK_INPUT_SIZE * 3)
+        .order(ByteOrder.nativeOrder())
+    private val genderPixels = IntArray(UTK_INPUT_SIZE * UTK_INPUT_SIZE)
+    private val nsfwBuffer: ByteBuffer = ByteBuffer.allocateDirect(4 * NSFW_INPUT_SIZE * NSFW_INPUT_SIZE * 3)
+        .order(ByteOrder.nativeOrder())
+    private val nsfwPixels = IntArray(NSFW_INPUT_SIZE * NSFW_INPUT_SIZE)
 
     private val modelLock = Any()
 
@@ -166,7 +174,9 @@ class OnDeviceAiEngine(private val context: Context) {
     suspend fun analyzeBitmap(
         bitmap: Bitmap,
         settings: ShieldSettings,
-        normalizedCoords: Boolean = false
+        normalizedCoords: Boolean = false,
+        runNsfw: Boolean = true,
+        previousNsfwScore: Float = 0f
     ): FrameAnalysisResult = withContext(Dispatchers.Default) {
         val startNs = System.nanoTime()
         initBundledModels()
@@ -187,7 +197,7 @@ class OnDeviceAiEngine(private val context: Context) {
             emptyList()
         }
 
-        // 2. Full-Body Pose Detection (when full-body blur is enabled and a face is present)
+        // 2. Full-Body Pose Detection (fast STREAM_MODE, only when full-body blur is enabled and a face is present)
         val detectedPose: Pose? = if (settings.fullBodyBlurEnabled && faces.isNotEmpty()) {
             try {
                 poseDetector.process(inputImage).awaitTask()
@@ -199,10 +209,12 @@ class OnDeviceAiEngine(private val context: Context) {
 
         val poseBodyRect = detectedPose?.let { computePoseBodyRect(it, imgW, imgH) }
 
-        // 3. Real-time Nudity / NSFW Neural Detection (works even when NO face is visible!)
-        val nsfwScore = if (settings.nsfwBlurEnabled) {
-            runOpenNsfwModel(bitmap) ?: 0f
-        } else 0f
+        // 3. Real-time Nudity / NSFW Neural Detection (throttled when requested for ultra-low latency)
+        val nsfwScore = when {
+            !settings.nsfwBlurEnabled -> 0f
+            runNsfw -> runOpenNsfwModel(bitmap) ?: 0f
+            else -> previousNsfwScore
+        }
         val nsfwTriggered = settings.nsfwBlurEnabled && nsfwScore >= settings.nsfwThreshold
 
         val useCustom = settings.detectionMode == DetectionMode.CUSTOM_MODEL && isCustomModelLoaded()
@@ -328,25 +340,20 @@ class OnDeviceAiEngine(private val context: Context) {
                 val scaled = Bitmap.createScaledBitmap(crop, UTK_INPUT_SIZE, UTK_INPUT_SIZE, true)
                 if (crop !== bitmap) crop.recycle()
 
-                val buffer = ByteBuffer.allocateDirect(4 * UTK_INPUT_SIZE * UTK_INPUT_SIZE * 3)
-                    .order(ByteOrder.nativeOrder())
-                val pixels = IntArray(UTK_INPUT_SIZE * UTK_INPUT_SIZE)
-                scaled.getPixels(pixels, 0, UTK_INPUT_SIZE, 0, 0, UTK_INPUT_SIZE, UTK_INPUT_SIZE)
+                genderBuffer.rewind()
+                scaled.getPixels(genderPixels, 0, UTK_INPUT_SIZE, 0, 0, UTK_INPUT_SIZE, UTK_INPUT_SIZE)
                 scaled.recycle()
 
-                for (px in pixels) {
-                    buffer.putFloat(((px shr 16) and 0xFF) / 255.0f)
-                    buffer.putFloat(((px shr 8) and 0xFF) / 255.0f)
-                    buffer.putFloat((px and 0xFF) / 255.0f)
+                for (px in genderPixels) {
+                    genderBuffer.putFloat(((px shr 16) and 0xFF) / 255.0f)
+                    genderBuffer.putFloat(((px shr 8) and 0xFF) / 255.0f)
+                    genderBuffer.putFloat((px and 0xFF) / 255.0f)
                 }
-                buffer.rewind()
+                genderBuffer.rewind()
 
                 val output = Array(1) { FloatArray(2) }
-                interpreter.run(buffer, output)
-                val maleProb = output[0][0]
-                val femaleProb = output[0][1]
-                val total = (maleProb + femaleProb).takeIf { it > 0.0001f } ?: 1f
-                (femaleProb / total).coerceIn(0f, 1f)
+                interpreter.run(genderBuffer, output)
+                extractClassProbability(output[0], targetIndex = 1)
             } catch (t: Throwable) {
                 Log.e(TAG, "Bundled gender model inference error", t)
                 null
@@ -363,29 +370,40 @@ class OnDeviceAiEngine(private val context: Context) {
         val interpreter = nsfwInterpreter ?: return null
         return try {
             val scaled256 = Bitmap.createScaledBitmap(bitmap, 256, 256, true)
-            val buffer = ByteBuffer.allocateDirect(4 * NSFW_INPUT_SIZE * NSFW_INPUT_SIZE * 3)
-                .order(ByteOrder.nativeOrder())
-            val pixels = IntArray(NSFW_INPUT_SIZE * NSFW_INPUT_SIZE)
+            nsfwBuffer.rewind()
             val offset = (256 - NSFW_INPUT_SIZE) / 2
-            scaled256.getPixels(pixels, 0, NSFW_INPUT_SIZE, offset, offset, NSFW_INPUT_SIZE, NSFW_INPUT_SIZE)
+            scaled256.getPixels(nsfwPixels, 0, NSFW_INPUT_SIZE, offset, offset, NSFW_INPUT_SIZE, NSFW_INPUT_SIZE)
             if (scaled256 !== bitmap) scaled256.recycle()
 
-            for (px in pixels) {
-                buffer.putFloat(Color.blue(px) - VGG_MEAN_B)
-                buffer.putFloat(Color.green(px) - VGG_MEAN_G)
-                buffer.putFloat(Color.red(px) - VGG_MEAN_R)
+            for (px in nsfwPixels) {
+                nsfwBuffer.putFloat(Color.blue(px) - VGG_MEAN_B)
+                nsfwBuffer.putFloat(Color.green(px) - VGG_MEAN_G)
+                nsfwBuffer.putFloat(Color.red(px) - VGG_MEAN_R)
             }
-            buffer.rewind()
+            nsfwBuffer.rewind()
 
             val output = Array(1) { FloatArray(2) }
-            interpreter.run(buffer, output)
-            val sfw = output[0][0]
-            val nsfw = output[0][1]
-            val sum = (sfw + nsfw).takeIf { it > 0.0001f } ?: 1f
-            (nsfw / sum).coerceIn(0f, 1f)
+            interpreter.run(nsfwBuffer, output)
+            extractClassProbability(output[0], targetIndex = 1)
         } catch (t: Throwable) {
             Log.e(TAG, "Open NSFW inference error", t)
             null
+        }
+    }
+
+    private fun extractClassProbability(scores: FloatArray, targetIndex: Int): Float {
+        if (scores.isEmpty()) return 0.5f
+        val idx = targetIndex.coerceIn(0, scores.lastIndex)
+        if (scores.size == 1) return scores[0].coerceIn(0f, 1f)
+        val hasNegative = scores.any { it < 0f }
+        val sum = scores.sum()
+        return if (hasNegative || sum > 1.05f || sum < 0.95f) {
+            val maxVal = scores.maxOrNull() ?: 0f
+            var expSum = 0.0
+            for (v in scores) expSum += kotlin.math.exp((v - maxVal).toDouble())
+            (kotlin.math.exp((scores[idx] - maxVal).toDouble()) / expSum.coerceAtLeast(1e-9)).toFloat().coerceIn(0f, 1f)
+        } else {
+            (scores[idx] / sum.coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
         }
     }
 

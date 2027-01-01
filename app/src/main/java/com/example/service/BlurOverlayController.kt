@@ -2,25 +2,41 @@ package com.example.service
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import com.example.model.BlurStyle
 import com.example.model.DetectedTarget
+import com.example.model.MaskTintColor
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Manages the system-wide transparent non-touchable blur overlay and optional draggable
- * quick-pause pill rendered over any app when PrivacyGuardService is active.
+ * System-wide touch-safe blur overlay controller.
+ *
+ * Key real-device fixes for Android 12–17 (including Xiaomi MIUI/HyperOS, Oppo, Vivo, Samsung):
+ * 1. NO permanent full-screen MATCH_PARENT overlay window! Each active blur target gets its own
+ *    tightly-sized overlay window so untouched screen areas have zero window covering them.
+ * 2. Every blur/NSFW mask window sets:
+ *    FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_NOT_TOUCH_MODAL |
+ *    FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS | FLAG_HARDWARE_ACCELERATED
+ *    AND WindowManager.LayoutParams.alpha = 0.78f (strictly below Android 12+'s 0.80f
+ *    MaximumObscuringOpacityForTouch) so scrolling, tapping, and clicking ALWAYS pass through!
+ * 3. GPU hardware rendering only (removed slow software BlurMaskFilter layer that caused freezes).
+ * 4. All WindowManager operations run strictly on the Main Looper Handler.
  */
 class BlurOverlayController(
     private val context: Context,
@@ -28,72 +44,274 @@ class BlurOverlayController(
     private val onStopRequested: () -> Unit
 ) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    private var overlayView: BlurOverlayView? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val targetWindows = ArrayList<OverlaySlot>(MAX_TARGET_SLOTS)
+    private var nsfwSlot: OverlaySlot? = null
     private var pillView: QuickPillView? = null
-    private var overlayAttached = false
     private var pillAttached = false
+    private var isStarted = false
+    private var temporarilyHidden = false
+
+    private var lastTargets: List<DetectedTarget> = emptyList()
+    private var lastStyle: BlurStyle = BlurStyle.FROSTED
+    private var lastTint: MaskTintColor = MaskTintColor.FROST_MIST
+    private var lastIntensity: Float = 0.85f
+    private var lastShowDot: Boolean = true
+    private var lastPaused: Boolean = false
+    private var lastNsfwActive: Boolean = false
+    private var lastNsfwScore: Float = 0f
+
+    private class OverlaySlot(
+        val view: MaskView,
+        val params: WindowManager.LayoutParams,
+        var attached: Boolean = false
+    )
 
     fun show(showFloatingPill: Boolean) {
-        if (!overlayAttached) {
-            val view = BlurOverlayView(context)
-            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        mainHandler.post {
+            isStarted = true
+            setFloatingPillVisibleInternal(showFloatingPill)
+        }
+    }
+
+    fun setFloatingPillVisible(visible: Boolean) {
+        mainHandler.post {
+            setFloatingPillVisibleInternal(visible)
+        }
+    }
+
+    fun setTemporarilyHidden(hidden: Boolean) {
+        mainHandler.post {
+            if (temporarilyHidden == hidden) return@post
+            temporarilyHidden = hidden
+            if (hidden) {
+                hideAllMasksInternal()
             } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                overlayType,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-            }
-            try {
-                windowManager.addView(view, params)
-                overlayView = view
-                overlayAttached = true
-            } catch (_: Throwable) {
+                applyStateInternal()
             }
         }
-        setFloatingPillVisible(showFloatingPill)
+    }
+
+    fun updateTargets(
+        targets: List<DetectedTarget>,
+        style: BlurStyle,
+        maskTint: MaskTintColor = MaskTintColor.FROST_MIST,
+        intensity: Float,
+        showIndicatorDot: Boolean,
+        isPaused: Boolean,
+        nsfwShieldActive: Boolean = false,
+        nsfwScore: Float = 0f
+    ) {
+        mainHandler.post {
+            lastTargets = targets.filter { it.shouldBlur }.take(MAX_TARGET_SLOTS)
+            lastStyle = style
+            lastTint = maskTint
+            lastIntensity = intensity
+            lastShowDot = showIndicatorDot
+            lastPaused = isPaused
+            lastNsfwActive = nsfwShieldActive
+            lastNsfwScore = nsfwScore
+            applyStateInternal()
+        }
+    }
+
+    fun clearTargets() {
+        mainHandler.post {
+            lastTargets = emptyList()
+            lastNsfwActive = false
+            lastNsfwScore = 0f
+            applyStateInternal()
+        }
+    }
+
+    fun hideAll() {
+        mainHandler.post {
+            isStarted = false
+            lastTargets = emptyList()
+            lastNsfwActive = false
+            temporarilyHidden = false
+            removePillInternal()
+            hideAllMasksInternal()
+            targetWindows.clear()
+            nsfwSlot = null
+        }
+    }
+
+    private fun applyStateInternal() {
+        pillView?.setPaused(lastPaused, lastTargets.size + if (lastNsfwActive) 1 else 0)
+
+        if (!isStarted || lastPaused || temporarilyHidden) {
+            hideAllMasksInternal()
+            return
+        }
+
+        val metrics = getRealScreenSize()
+        val sw = metrics.first.coerceAtLeast(1)
+        val sh = metrics.second.coerceAtLeast(1)
+
+        if (lastNsfwActive) {
+            // Hide individual boxes and display a single touch-pass-through NSFW shield
+            for (slot in targetWindows) {
+                detachSlot(slot)
+            }
+            val slot = nsfwSlot ?: createMaskSlot(sw, sh).also { nsfwSlot = it }
+            slot.params.x = 0
+            slot.params.y = 0
+            slot.params.width = sw
+            slot.params.height = sh
+            // Strictly < 0.80f so Android 12+ lets the user scroll/tap away from an NSFW post!
+            slot.params.alpha = SAFE_TOUCH_OPACITY
+            slot.view.configure(
+                style = lastStyle,
+                tint = lastTint,
+                intensity = lastIntensity,
+                showDot = false,
+                isNsfwVeil = true,
+                nsfwScore = lastNsfwScore
+            )
+            attachOrUpdateSlot(slot)
+            return
+        }
+
+        // Hide NSFW veil if inactive
+        nsfwSlot?.let { detachSlot(it) }
+
+        if (lastTargets.isEmpty()) {
+            for (slot in targetWindows) {
+                detachSlot(slot)
+            }
+            return
+        }
+
+        // Ensure enough pooled slots
+        while (targetWindows.size < lastTargets.size) {
+            targetWindows.add(createMaskSlot(100, 100))
+        }
+
+        // Position & size each window tightly to its exact face/body rectangle
+        for (i in targetWindows.indices) {
+            val slot = targetWindows[i]
+            if (i >= lastTargets.size) {
+                detachSlot(slot)
+                continue
+            }
+            val target = lastTargets[i]
+            val rect = if (target.normalized) {
+                RectF(
+                    target.shieldBounds.left * sw,
+                    target.shieldBounds.top * sh,
+                    target.shieldBounds.right * sw,
+                    target.shieldBounds.bottom * sh
+                )
+            } else {
+                RectF(target.shieldBounds)
+            }
+
+            val left = rect.left.roundToInt().coerceIn(0, sw - 2)
+            val top = rect.top.roundToInt().coerceIn(0, sh - 2)
+            val right = rect.right.roundToInt().coerceIn(left + 2, sw)
+            val bottom = rect.bottom.roundToInt().coerceIn(top + 2, sh)
+            val w = (right - left).coerceAtLeast(16)
+            val h = (bottom - top).coerceAtLeast(16)
+
+            slot.params.x = left
+            slot.params.y = top
+            slot.params.width = w
+            slot.params.height = h
+            // Strictly < 0.80f for Android 12+ Untrusted Touch Pass-Through
+            slot.params.alpha = SAFE_TOUCH_OPACITY
+            slot.view.configure(
+                style = lastStyle,
+                tint = lastTint,
+                intensity = lastIntensity,
+                showDot = lastShowDot,
+                isNsfwVeil = false,
+                nsfwScore = 0f
+            )
+            attachOrUpdateSlot(slot)
+        }
+    }
+
+    private fun hideAllMasksInternal() {
+        nsfwSlot?.let { detachSlot(it) }
+        for (slot in targetWindows) {
+            detachSlot(slot)
+        }
+    }
+
+    private fun createMaskSlot(widthPx: Int, heightPx: Int): OverlaySlot {
+        val params = WindowManager.LayoutParams(
+            widthPx,
+            heightPx,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            alpha = SAFE_TOUCH_OPACITY
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        return OverlaySlot(view = MaskView(context), params = params, attached = false)
+    }
+
+    private fun attachOrUpdateSlot(slot: OverlaySlot) {
+        try {
+            if (!slot.attached) {
+                windowManager.addView(slot.view, slot.params)
+                slot.attached = true
+            } else {
+                windowManager.updateViewLayout(slot.view, slot.params)
+            }
+            slot.view.invalidate()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun detachSlot(slot: OverlaySlot) {
+        if (!slot.attached) return
+        try {
+            windowManager.removeView(slot.view)
+        } catch (_: Throwable) {
+        }
+        slot.attached = false
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    fun setFloatingPillVisible(visible: Boolean) {
+    private fun setFloatingPillVisibleInternal(visible: Boolean) {
         if (!visible) {
-            removePill()
+            removePillInternal()
             return
         }
         if (pillAttached) return
 
         val density = context.resources.displayMetrics.density
         val sizePx = (48 * density).toInt()
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
         val params = WindowManager.LayoutParams(
             sizePx,
             sizePx,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = (12 * density).toInt()
-            y = (140 * density).toInt()
+            y = (160 * density).toInt()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
         val view = QuickPillView(context).apply {
@@ -133,6 +351,10 @@ class BlurOverlayController(
                         }
                         true
                     }
+                    MotionEvent.ACTION_CANCEL -> {
+                        moved = false
+                        false
+                    }
                     else -> false
                 }
             }
@@ -145,37 +367,7 @@ class BlurOverlayController(
         }
     }
 
-    fun updateTargets(
-        targets: List<DetectedTarget>,
-        style: BlurStyle,
-        maskTint: com.example.model.MaskTintColor = com.example.model.MaskTintColor.FROST_MIST,
-        intensity: Float,
-        showIndicatorDot: Boolean,
-        isPaused: Boolean,
-        nsfwShieldActive: Boolean = false,
-        nsfwScore: Float = 0f
-    ) {
-        overlayView?.updateState(targets, style, maskTint, intensity, showIndicatorDot, isPaused, nsfwShieldActive, nsfwScore)
-        pillView?.setPaused(isPaused, targets.count { it.shouldBlur } + if (nsfwShieldActive) 1 else 0)
-    }
-
-    fun clearTargets() {
-        overlayView?.updateState(emptyList(), BlurStyle.FROSTED, com.example.model.MaskTintColor.FROST_MIST, 0.85f, true, false, false, 0f)
-    }
-
-    fun hideAll() {
-        removePill()
-        if (overlayAttached && overlayView != null) {
-            try {
-                windowManager.removeView(overlayView)
-            } catch (_: Throwable) {
-            }
-            overlayView = null
-            overlayAttached = false
-        }
-    }
-
-    private fun removePill() {
+    private fun removePillInternal() {
         if (pillAttached && pillView != null) {
             try {
                 windowManager.removeView(pillView)
@@ -186,22 +378,42 @@ class BlurOverlayController(
         }
     }
 
-    private class BlurOverlayView(context: Context) : View(context) {
-        private var targets: List<DetectedTarget> = emptyList()
+    private fun overlayWindowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = DisplayMetrics()
+            val displayManager = context.getSystemService(DisplayManager::class.java)
+            @Suppress("DEPRECATION")
+            displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    /**
+     * Lightweight GPU-accelerated single-target mask view.
+     * Sized strictly to one blurred box (or the NSFW veil when triggered).
+     */
+    private class MaskView(context: Context) : View(context) {
         private var style: BlurStyle = BlurStyle.FROSTED
         private var tintColor: Int = Color.parseColor("#D2E4EB")
         private var intensity: Float = 0.85f
         private var showDot: Boolean = true
-        private var isPaused: Boolean = false
-        private var nsfwShieldActive: Boolean = false
+        private var isNsfwVeil: Boolean = false
         private var nsfwScore: Float = 0f
 
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.FILL
-        }
-        private val frostEdgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.style = Paint.Style.FILL
-            maskFilter = BlurMaskFilter(22f, BlurMaskFilter.Blur.NORMAL)
         }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.style = Paint.Style.STROKE
@@ -216,40 +428,35 @@ class BlurOverlayController(
         }
         private val nsfwTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#FB7185")
-            textSize = 42f
+            textSize = 40f
             isFakeBoldText = true
             textAlign = Paint.Align.CENTER
         }
-
-        init {
-            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        private val hintTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CBD5E1")
+            textSize = 28f
+            textAlign = Paint.Align.CENTER
         }
+        private val rect = RectF()
 
-        fun updateState(
-            newTargets: List<DetectedTarget>,
-            newStyle: BlurStyle,
-            newTint: com.example.model.MaskTintColor,
-            newIntensity: Float,
-            newShowDot: Boolean,
-            newPaused: Boolean,
-            newNsfwActive: Boolean,
-            newNsfwScore: Float
+        fun configure(
+            style: BlurStyle,
+            tint: MaskTintColor,
+            intensity: Float,
+            showDot: Boolean,
+            isNsfwVeil: Boolean,
+            nsfwScore: Float
         ) {
-            targets = newTargets
-            style = newStyle
-            tintColor = newTint.argbHex.toInt()
-            intensity = newIntensity
-            showDot = newShowDot
-            isPaused = newPaused
-            nsfwShieldActive = newNsfwActive
-            nsfwScore = newNsfwScore
-            postInvalidate()
+            this.style = style
+            this.tintColor = tint.argbHex.toInt()
+            this.intensity = intensity
+            this.showDot = showDot
+            this.isNsfwVeil = isNsfwVeil
+            this.nsfwScore = nsfwScore
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (isPaused) return
-
             val vw = width.toFloat()
             val vh = height.toFloat()
             if (vw <= 0f || vh <= 0f) return
@@ -258,96 +465,67 @@ class BlurOverlayController(
             val tg = Color.green(tintColor)
             val tb = Color.blue(tintColor)
 
-            if (nsfwShieldActive) {
-                fillPaint.color = Color.argb(246, tr / 3 + 6, tg / 3 + 8, tb / 3 + 12)
+            if (isNsfwVeil) {
+                fillPaint.color = Color.argb(255, (tr / 4) + 8, (tg / 4) + 10, (tb / 4) + 14)
                 canvas.drawRect(0f, 0f, vw, vh, fillPaint)
-                strokePaint.color = Color.argb(145, 251, 113, 133)
-                val badge = RectF(vw * 0.12f, vh * 0.44f, vw * 0.88f, vh * 0.56f)
-                fillPaint.color = Color.argb(255, 20, 26, 36)
-                canvas.drawRoundRect(badge, 32f, 32f, fillPaint)
-                canvas.drawRoundRect(badge, 32f, 32f, strokePaint)
-                val label = "NSFW FULL SHIELD • ${(nsfwScore * 100).toInt()}%"
-                val textY = badge.centerY() - (nsfwTextPaint.descent() + nsfwTextPaint.ascent()) / 2f
-                canvas.drawText(label, badge.centerX(), textY, nsfwTextPaint)
+                strokePaint.color = Color.argb(180, 251, 113, 133)
+                rect.set(vw * 0.10f, vh * 0.42f, vw * 0.90f, vh * 0.58f)
+                fillPaint.color = Color.argb(255, 18, 24, 34)
+                canvas.drawRoundRect(rect, 32f, 32f, fillPaint)
+                canvas.drawRoundRect(rect, 32f, 32f, strokePaint)
+                val label = "NSFW SHIELD • ${(nsfwScore * 100).toInt()}%"
+                canvas.drawText(label, rect.centerX(), rect.centerY() - 10f, nsfwTextPaint)
+                canvas.drawText("Scroll away to continue", rect.centerX(), rect.centerY() + 34f, hintTextPaint)
                 return
             }
 
-            if (targets.isEmpty()) return
+            rect.set(0f, 0f, vw, vh)
+            val radius = min(vw, vh) * 0.22f
 
-            for (target in targets) {
-                if (!target.shouldBlur) continue
-                val rect = if (target.normalized) {
-                    RectF(
-                        target.shieldBounds.left * vw,
-                        target.shieldBounds.top * vh,
-                        target.shieldBounds.right * vw,
-                        target.shieldBounds.bottom * vh
-                    )
-                } else {
-                    target.shieldBounds
+            when (style) {
+                BlurStyle.FROSTED -> {
+                    val alpha = (210 + intensity * 45).toInt().coerceIn(210, 255)
+                    fillPaint.color = Color.argb(alpha, tr, tg, tb)
+                    canvas.drawRoundRect(rect, radius, radius, fillPaint)
+                    strokePaint.color = Color.argb(125, 45, 212, 191)
+                    canvas.drawRoundRect(rect, radius, radius, strokePaint)
                 }
-                val radius = min(rect.width(), rect.height()) * 0.24f
 
-                when (style) {
-                    BlurStyle.FROSTED -> {
-                        val alpha = (202 + intensity * 48).toInt().coerceIn(195, 252)
-                        frostEdgePaint.color = Color.argb((alpha * 0.55f).toInt(), tr / 2, tg / 2, tb / 2)
-                        canvas.drawRoundRect(rect, radius, radius, frostEdgePaint)
-                        fillPaint.color = Color.argb(alpha, tr, tg, tb)
-                        canvas.drawRoundRect(rect, radius, radius, fillPaint)
-                        strokePaint.color = Color.argb(120, 45, 212, 191)
-                        canvas.drawRoundRect(rect, radius, radius, strokePaint)
-                    }
-
-                    BlurStyle.MOSAIC -> {
-                        val cells = (9 - (intensity * 4)).toInt().coerceIn(4, 9)
-                        val cw = rect.width() / cells
-                        val ch = rect.height() / cells
-                        for (r in 0 until cells) {
-                            for (c in 0 until cells) {
-                                val delta = ((r * 17 + c * 31) % 36) - 18
-                                gridPaint.color = Color.argb(
-                                    246,
-                                    (tr + delta).coerceIn(0, 255),
-                                    (tg + delta).coerceIn(0, 255),
-                                    (tb + delta).coerceIn(0, 255)
-                                )
-                                canvas.drawRect(
-                                    rect.left + c * cw,
-                                    rect.top + r * ch,
-                                    rect.left + (c + 1) * cw + 1f,
-                                    rect.top + (r + 1) * ch + 1f,
-                                    gridPaint
-                                )
-                            }
+                BlurStyle.MOSAIC -> {
+                    val cells = (8 - (intensity * 4)).toInt().coerceIn(4, 8)
+                    val cw = vw / cells
+                    val ch = vh / cells
+                    for (r in 0 until cells) {
+                        for (c in 0 until cells) {
+                            val delta = ((r * 17 + c * 31) % 42) - 21
+                            gridPaint.color = Color.rgb(
+                                (tr + delta).coerceIn(0, 255),
+                                (tg + delta).coerceIn(0, 255),
+                                (tb + delta).coerceIn(0, 255)
+                            )
+                            canvas.drawRect(c * cw, r * ch, (c + 1) * cw + 1f, (r + 1) * ch + 1f, gridPaint)
                         }
-                        strokePaint.color = Color.argb(120, 45, 212, 191)
-                        canvas.drawRoundRect(rect, 8f, 8f, strokePaint)
                     }
-
-                    BlurStyle.SOLID -> {
-                        fillPaint.color = Color.rgb(tr, tg, tb)
-                        canvas.drawRoundRect(rect, radius, radius, fillPaint)
-                        strokePaint.color = Color.argb(160, 45, 212, 191)
-                        canvas.drawRoundRect(rect, radius, radius, strokePaint)
-                    }
-
-                    BlurStyle.DARK_VEIL -> {
-                        val alpha = (218 + intensity * 34).toInt().coerceIn(210, 252)
-                        fillPaint.color = Color.argb(alpha, tr / 2, tg / 2, tb / 2)
-                        canvas.drawRoundRect(rect, radius, radius, fillPaint)
-                    }
+                    strokePaint.color = Color.argb(125, 45, 212, 191)
+                    canvas.drawRoundRect(rect, 8f, 8f, strokePaint)
                 }
 
-                if (showDot) {
-                    val dr = min(rect.width(), rect.height()).coerceAtLeast(40f) * 0.032f
-                    canvas.drawCircle(
-                        rect.right - dr * 2.5f,
-                        rect.top + dr * 2.5f,
-                        dr.coerceIn(5f, 10f),
-                        dotPaint
-                    )
+                BlurStyle.SOLID -> {
+                    fillPaint.color = Color.rgb(tr, tg, tb)
+                    canvas.drawRoundRect(rect, radius, radius, fillPaint)
+                    strokePaint.color = Color.argb(160, 45, 212, 191)
+                    canvas.drawRoundRect(rect, radius, radius, strokePaint)
                 }
+
+                BlurStyle.DARK_VEIL -> {
+                    fillPaint.color = Color.rgb(tr / 2, tg / 2, tb / 2)
+                    canvas.drawRoundRect(rect, radius, radius, fillPaint)
+                }
+            }
+
+            if (showDot) {
+                val dr = min(vw, vh).coerceAtLeast(40f) * 0.032f
+                canvas.drawCircle(vw - dr * 2.5f, dr * 2.5f, dr.coerceIn(5f, 10f), dotPaint)
             }
         }
     }
@@ -376,7 +554,7 @@ class BlurOverlayController(
             val cy = height / 2f
             val r = min(cx, cy) - 4f
 
-            bgPaint.color = Color.argb(228, 11, 17, 23)
+            bgPaint.color = Color.argb(232, 11, 17, 23)
             canvas.drawCircle(cx, cy, r, bgPaint)
 
             ringPaint.color = when {
@@ -388,7 +566,6 @@ class BlurOverlayController(
 
             corePaint.color = ringPaint.color
             if (paused) {
-                // Pause bars
                 val barW = r * 0.16f
                 val barH = r * 0.48f
                 canvas.drawRoundRect(cx - barW * 1.6f, cy - barH / 2, cx - barW * 0.6f, cy + barH / 2, 4f, 4f, corePaint)
@@ -397,5 +574,11 @@ class BlurOverlayController(
                 canvas.drawCircle(cx, cy, r * 0.30f, corePaint)
             }
         }
+    }
+
+    companion object {
+        private const val MAX_TARGET_SLOTS = 6
+        // Strictly < 0.80f (Android 12+ MaximumObscuringOpacityForTouch) so touches ALWAYS pass through!
+        private const val SAFE_TOUCH_OPACITY = 0.78f
     }
 }
