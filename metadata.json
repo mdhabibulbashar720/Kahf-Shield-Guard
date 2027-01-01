@@ -1,0 +1,6 @@
+{
+  "name": "Kahf Blur Shield",
+  "description": "Muslim Ummah Eye Guard — Developed By Bangladesh. 100% offline real-time AI screen blur shield with face, full-body, and NSFW protection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

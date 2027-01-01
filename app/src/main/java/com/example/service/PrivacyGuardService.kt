@@ -1,0 +1,865 @@
+package com.example.service
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Process
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.VeilShieldApp
+import com.example.ai.FemaleVoiceDetector
+import com.example.ai.OnDeviceAiEngine
+import com.example.model.DetectedTarget
+import com.example.model.EventSource
+import com.example.model.LiveTelemetry
+import com.example.model.ShieldSettings
+import com.example.model.ShieldStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Shared in-process state bus for live telemetry from PrivacyGuardService.
+ */
+object ShieldRuntimeState {
+    private val _telemetry = MutableStateFlow(LiveTelemetry())
+    val telemetry: StateFlow<LiveTelemetry> = _telemetry.asStateFlow()
+
+    fun update(transform: (LiveTelemetry) -> LiveTelemetry) {
+        _telemetry.update(transform)
+    }
+
+    fun reset() {
+        _telemetry.value = LiveTelemetry()
+    }
+}
+
+/**
+ * Real-time offline screen capture and blur overlay Foreground Service.
+ * Uses MediaProjection + VirtualDisplay + ImageReader + ML Kit Face Detection / LiteRT.
+ * Compliant with Android 14/15/16+ foregroundServiceType="mediaProjection".
+ */
+class PrivacyGuardService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var aiEngine: OnDeviceAiEngine
+    private lateinit var overlayController: BlurOverlayController
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+
+    private val voiceDetector = FemaleVoiceDetector(VOICE_SAMPLE_RATE)
+    private var voiceGuardJob: Job? = null
+    private val volumeLock = Any()
+    @Volatile
+    private var savedStreamVolume: Int? = null
+    @Volatile
+    private var isVoiceMuted = false
+    private var lastVoiceLoggedMs = 0L
+
+    private var currentSettings = ShieldSettings()
+    private var settingsJob: Job? = null
+    private var isPaused = false
+    private var isProcessingFrame = false
+    private var lastProcessedMs = 0L
+    private var lastLoggedMs = 0L
+    private var totalLatencyAccum = 0L
+    private var lastActiveTargets: List<DetectedTarget> = emptyList()
+    private var lastDetectionTimestampMs = 0L
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            stopGuardAndSelf()
+        }
+    }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!currentSettings.pauseOnLockScreen) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (!isPaused) {
+                        isPaused = true
+                        overlayController.clearTargets()
+                        restoreMediaVolume()
+                        ShieldRuntimeState.update {
+                            it.copy(
+                                status = ShieldStatus.PAUSED,
+                                activeBlurredTargets = 0,
+                                femaleVoiceMuted = false
+                            )
+                        }
+                        refreshNotification()
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    if (isPaused) {
+                        isPaused = false
+                        ShieldRuntimeState.update { it.copy(status = ShieldStatus.ACTIVE) }
+                        refreshNotification()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        aiEngine = OnDeviceAiEngine(applicationContext)
+        overlayController = BlurOverlayController(
+            context = this,
+            onTogglePause = { togglePause() },
+            onStopRequested = { stopGuardAndSelf() }
+        )
+
+        val app = application as VeilShieldApp
+        settingsJob = serviceScope.launch {
+            app.repository.settings.collectLatest { settings ->
+                currentSettings = settings
+                overlayController.setFloatingPillVisible(settings.showFloatingPill)
+                if (settings.customModelPath != null) {
+                    aiEngine.loadCustomModel(settings.customModelPath)
+                }
+                ShieldRuntimeState.update {
+                    it.copy(engineModeLabel = buildString {
+                        when {
+                            settings.targetGender.key == "all" || settings.detectionMode.key == "all_faces" -> append("All")
+                            settings.targetGender.key == "male" -> append("Male")
+                            else -> append("Female")
+                        }
+                        if (settings.fullBodyBlurEnabled) append(" + Body")
+                        if (settings.nsfwBlurEnabled) append(" + NSFW")
+                        if (settings.femaleVoiceGuardEnabled) append(" + Voice")
+                    })
+                }
+                syncVoiceGuardState()
+            }
+        }
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep foreground protection & overlay alive when user clears app from Recents.
+        // Guard only stops when user explicitly taps Stop inside the app or notification.
+        super.onTaskRemoved(rootIntent)
+        if (mediaProjection != null) {
+            refreshNotification()
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopGuardAndSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PAUSE -> {
+                togglePause()
+                return START_STICKY
+            }
+            ACTION_START -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (resultCode != Activity.RESULT_OK || data == null) {
+                    ShieldRuntimeState.update {
+                        it.copy(status = ShieldStatus.ERROR, errorMessage = "Screen capture permission denied")
+                    }
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startProjectionForeground(resultCode, data)
+                return START_STICKY
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startProjectionForeground(resultCode: Int, data: Intent) {
+        val notification = buildNotification()
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else 0
+            )
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground failed", t)
+            ShieldRuntimeState.update {
+                it.copy(status = ShieldStatus.ERROR, errorMessage = t.message ?: "Cannot start foreground service")
+            }
+            stopSelf()
+            return
+        }
+
+        val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = mpManager.getMediaProjection(resultCode, data)
+        if (projection == null) {
+            ShieldRuntimeState.update {
+                it.copy(status = ShieldStatus.ERROR, errorMessage = "MediaProjection unavailable")
+            }
+            stopGuardAndSelf()
+            return
+        }
+
+        mediaProjection = projection
+        projection.registerCallback(projectionCallback, null)
+
+        val metrics = getCaptureMetrics()
+        // Downscale capture resolution for ultra-fast (< 200ms) offline ML inference while keeping accurate normalized coords
+        val scale = 0.5f
+        val capW = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
+        val capH = (metrics.heightPixels * scale).toInt().coerceAtLeast(640)
+
+        captureThread = HandlerThread("VeilShieldCapture").apply { start() }
+        captureHandler = Handler(captureThread!!.looper)
+
+        imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2).apply {
+            setOnImageAvailableListener({ reader ->
+                handleIncomingFrame(reader)
+            }, captureHandler)
+        }
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "VeilShieldVirtualDisplay",
+            capW,
+            capH,
+            metrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader!!.surface,
+            null,
+            captureHandler
+        )
+
+        overlayController.show(currentSettings.showFloatingPill)
+        isPaused = false
+        totalLatencyAccum = 0L
+        ShieldRuntimeState.update {
+            LiveTelemetry(
+                status = ShieldStatus.ACTIVE,
+                sessionStartedAtMs = System.currentTimeMillis(),
+                engineModeLabel = it.engineModeLabel
+            )
+        }
+        syncVoiceGuardState()
+    }
+
+    private fun syncVoiceGuardState() {
+        val shouldRun = mediaProjection != null &&
+            currentSettings.femaleVoiceGuardEnabled &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        if (shouldRun && voiceGuardJob?.isActive != true) {
+            startVoiceGuardLoop()
+        } else if (!shouldRun && voiceGuardJob != null) {
+            stopVoiceGuardLoop()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startVoiceGuardLoop() {
+        val projection = mediaProjection ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+
+        voiceGuardJob?.cancel()
+        voiceDetector.reset()
+        voiceGuardJob = serviceScope.launch(Dispatchers.IO) {
+            var audioRecord: AudioRecord? = null
+            try {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    VOICE_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(VOICE_FRAME_SIZE * 4)
+
+                val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .excludeUid(Process.myUid())
+                    .build()
+
+                val audioFormat = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(VOICE_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+
+                audioRecord = AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(captureConfig)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(minBuf)
+                    .build()
+
+                if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+                    Log.w(TAG, "AudioRecord playback capture failed to initialize")
+                    return@launch
+                }
+
+                audioRecord.startRecording()
+                ShieldRuntimeState.update { it.copy(voiceGuardRunning = true) }
+
+                val pcmBuffer = ShortArray(VOICE_FRAME_SIZE)
+                var consecutiveFemaleFrames = 0
+                var consecutiveMaleFrames = 0
+                var lastFemaleDetectedMs = 0L
+                var mutedAtMs = 0L
+                var sawNonZeroWhileMuted = false
+                var captureZeroedByMute = false
+
+                while (isActive && mediaProjection != null && currentSettings.femaleVoiceGuardEnabled) {
+                    if (isPaused) {
+                        if (isVoiceMuted) {
+                            restoreMediaVolume()
+                            ShieldRuntimeState.update { it.copy(femaleVoiceMuted = false, lastVoiceIsMale = false) }
+                            refreshNotification()
+                        }
+                        consecutiveFemaleFrames = 0
+                        consecutiveMaleFrames = 0
+                        delay(150L)
+                        continue
+                    }
+
+                    val read = audioRecord.read(pcmBuffer, 0, pcmBuffer.size)
+                    if (read <= 0) {
+                        delay(20L)
+                        continue
+                    }
+
+                    val result = voiceDetector.analyze(
+                        pcm = pcmBuffer,
+                        length = read,
+                        sensitivityThreshold = currentSettings.voiceSensitivity
+                    )
+
+                    val now = System.currentTimeMillis()
+                    if (isVoiceMuted && result.peakAmplitude > 2) {
+                        sawNonZeroWhileMuted = true
+                        captureZeroedByMute = false
+                    }
+
+                    if (result.isFemaleVoice) {
+                        consecutiveFemaleFrames++
+                        consecutiveMaleFrames = 0
+                        lastFemaleDetectedMs = now
+                    } else if (result.isMaleVoice) {
+                        consecutiveMaleFrames++
+                        consecutiveFemaleFrames = 0
+                    } else {
+                        consecutiveFemaleFrames = 0
+                        consecutiveMaleFrames = 0
+                    }
+
+                    // Fast-path silence (~64ms) when strong female pitch is unmistakable, else 2 frames (~128ms)
+                    val strongFemaleNow = result.isFemaleVoice &&
+                        result.pitchHz in 176..302 &&
+                        result.confidence >= (currentSettings.voiceSensitivity + 0.13f).coerceAtMost(0.92f)
+
+                    val triggerMute = strongFemaleNow || consecutiveFemaleFrames >= 2
+
+                    // Never stay silent during male speech or clearly non-female audio
+                    val immediateMaleRelease = isVoiceMuted && consecutiveMaleFrames >= 1
+                    val nonFemaleSoundPlaying = result.rmsDb > -38f && !result.isFemaleVoice
+
+                    // On some OEMs setting STREAM_MUSIC=0 zeroes AudioPlaybackCapture PCM.
+                    // Wait slightly longer (1100ms) before probing if zeroed so speech doesn't chop-chop stutter.
+                    val oemZeroedWhileMuted = isVoiceMuted &&
+                        currentSettings.voiceFullMute &&
+                        !sawNonZeroWhileMuted &&
+                        (now - mutedAtMs) >= 180L
+
+                    val releaseHoldMs = when {
+                        oemZeroedWhileMuted -> VOICE_ZERO_CAPTURE_PROBE_MS
+                        nonFemaleSoundPlaying -> VOICE_NON_FEMALE_RELEASE_MS
+                        else -> VOICE_RELEASE_HOLD_MS
+                    }
+
+                    if (oemZeroedWhileMuted && (now - mutedAtMs) >= 600L) {
+                        captureZeroedByMute = true
+                    }
+
+                    val shouldMuteNow = when {
+                        immediateMaleRelease -> false
+                        triggerMute -> true
+                        isVoiceMuted && (now - lastFemaleDetectedMs) < releaseHoldMs -> true
+                        else -> false
+                    }
+
+                    if (shouldMuteNow && !isVoiceMuted) {
+                        applyMediaMute(currentSettings.voiceFullMute)
+                        mutedAtMs = now
+                        sawNonZeroWhileMuted = false
+                        refreshNotification()
+                        if ((now - lastVoiceLoggedMs) >= 3000L) {
+                            lastVoiceLoggedMs = now
+                            val app = application as VeilShieldApp
+                            app.repository.logEvent(
+                                source = EventSource.VOICE_GUARD,
+                                sourceLabel = if (currentSettings.voiceFullMute) {
+                                    "Female Voice Silenced (${result.pitchHz} Hz)"
+                                } else {
+                                    "Female Voice Ducked (${result.pitchHz} Hz)"
+                                },
+                                facesDetected = 1,
+                                facesBlurred = 1,
+                                latencyMs = 64L,
+                                blurStyle = currentSettings.blurStyle,
+                                engineLabel = "DSP Female-Only"
+                            )
+                        }
+                    } else if (!shouldMuteNow && isVoiceMuted) {
+                        restoreMediaVolume()
+                        refreshNotification()
+                    }
+
+                    ShieldRuntimeState.update { prev ->
+                        prev.copy(
+                            voiceGuardRunning = true,
+                            femaleVoiceMuted = isVoiceMuted,
+                            lastVoiceIsMale = !isVoiceMuted && result.isMaleVoice,
+                            voiceCaptureBlockedByMute = captureZeroedByMute,
+                            lastDetectedPitchHz = result.pitchHz,
+                            lastVoiceConfidence = result.confidence
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Voice guard loop stopped: ${t.message}")
+            } finally {
+                try {
+                    audioRecord?.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    audioRecord?.release()
+                } catch (_: Throwable) {
+                }
+                restoreMediaVolume()
+                voiceDetector.reset()
+                ShieldRuntimeState.update {
+                    it.copy(
+                        voiceGuardRunning = false,
+                        femaleVoiceMuted = false,
+                        lastVoiceIsMale = false,
+                        voiceCaptureBlockedByMute = false,
+                        lastDetectedPitchHz = 0,
+                        lastVoiceConfidence = 0f
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stopVoiceGuardLoop() {
+        voiceGuardJob?.cancel()
+        voiceGuardJob = null
+        restoreMediaVolume()
+        voiceDetector.reset()
+        ShieldRuntimeState.update {
+            it.copy(
+                voiceGuardRunning = false,
+                femaleVoiceMuted = false,
+                lastVoiceIsMale = false,
+                voiceCaptureBlockedByMute = false,
+                lastDetectedPitchHz = 0,
+                lastVoiceConfidence = 0f
+            )
+        }
+    }
+
+    private fun applyMediaMute(fullMute: Boolean) {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        synchronized(volumeLock) {
+            try {
+                val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (savedStreamVolume == null) {
+                    savedStreamVolume = current
+                }
+                val orig = savedStreamVolume ?: current
+                val target = if (fullMute) {
+                    0
+                } else {
+                    (orig * 0.15f).toInt().coerceIn(0, orig)
+                }
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                isVoiceMuted = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to adjust media volume: ${t.message}")
+            }
+        }
+    }
+
+    private fun restoreMediaVolume() {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        synchronized(volumeLock) {
+            val saved = savedStreamVolume
+            if (saved != null) {
+                try {
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Unable to restore media volume: ${t.message}")
+                }
+                savedStreamVolume = null
+            }
+            isVoiceMuted = false
+        }
+    }
+
+    private fun handleIncomingFrame(reader: ImageReader) {
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        val now = System.currentTimeMillis()
+        if (isPaused || isProcessingFrame || (now - lastProcessedMs) < currentSettings.scanIntervalMs) {
+            image.close()
+            // Hold last boxes briefly for smooth UX up to 900ms
+            if (!isPaused && lastActiveTargets.isNotEmpty() && (now - lastDetectionTimestampMs) > 950L) {
+                lastActiveTargets = emptyList()
+                overlayController.clearTargets()
+            }
+            return
+        }
+
+        isProcessingFrame = true
+        lastProcessedMs = now
+
+        val bitmap = try {
+            imageToBitmap(image)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            image.close()
+        }
+
+        if (bitmap == null) {
+            isProcessingFrame = false
+            return
+        }
+
+        val snapshotSettings = currentSettings
+        serviceScope.launch {
+            try {
+                val result = aiEngine.analyzeBitmap(
+                    bitmap = bitmap,
+                    settings = snapshotSettings,
+                    normalizedCoords = true
+                )
+                val blurredTargets = result.targets.filter { it.shouldBlur }
+
+                if (result.nsfwTriggered || blurredTargets.isNotEmpty()) {
+                    lastActiveTargets = blurredTargets
+                    lastDetectionTimestampMs = System.currentTimeMillis()
+                    overlayController.updateTargets(
+                        targets = blurredTargets,
+                        style = snapshotSettings.blurStyle,
+                        maskTint = snapshotSettings.maskTint,
+                        intensity = snapshotSettings.blurIntensity,
+                        showIndicatorDot = snapshotSettings.showIndicatorDot,
+                        isPaused = isPaused,
+                        nsfwShieldActive = result.nsfwTriggered,
+                        nsfwScore = result.nsfwScore
+                    )
+                } else if (System.currentTimeMillis() - lastDetectionTimestampMs > 850L) {
+                    lastActiveTargets = emptyList()
+                    overlayController.clearTargets()
+                }
+
+                totalLatencyAccum += result.inferenceLatencyMs
+                ShieldRuntimeState.update { prev ->
+                    val frames = prev.framesProcessed + 1
+                    prev.copy(
+                        status = if (isPaused) ShieldStatus.PAUSED else ShieldStatus.ACTIVE,
+                        lastLatencyMs = result.inferenceLatencyMs,
+                        avgLatencyMs = totalLatencyAccum / frames,
+                        framesProcessed = frames,
+                        activeBlurredTargets = blurredTargets.size,
+                        totalBlurredSession = prev.totalBlurredSession + blurredTargets.size + if (result.nsfwTriggered) 1 else 0,
+                        lastNsfwScore = result.nsfwScore,
+                        nsfwShieldActive = result.nsfwTriggered
+                    )
+                }
+
+                // Log real detection events to Room (throttled to 1 event per 2.5s)
+                val logNow = System.currentTimeMillis()
+                if ((result.nsfwTriggered || blurredTargets.isNotEmpty()) && (logNow - lastLoggedMs) >= 2500L) {
+                    lastLoggedMs = logNow
+                    val app = application as VeilShieldApp
+                    val source = when {
+                        result.nsfwTriggered -> EventSource.NSFW_SHIELD
+                        snapshotSettings.customModelPath != null &&
+                            snapshotSettings.detectionMode.key == "custom_model" -> EventSource.CUSTOM_MODEL
+                        else -> EventSource.SCREEN_GUARD
+                    }
+                    app.repository.logEvent(
+                        source = source,
+                        sourceLabel = if (result.nsfwTriggered) "NSFW Nudity Shield (${(result.nsfwScore * 100).toInt()}%)"
+                        else if (snapshotSettings.fullBodyBlurEnabled) "Full Body Shield"
+                        else "Screen Guard Overlay",
+                        facesDetected = result.totalFaces,
+                        facesBlurred = if (result.nsfwTriggered) maxOf(result.blurredCount, 1) else result.blurredCount,
+                        latencyMs = result.inferenceLatencyMs,
+                        blurStyle = snapshotSettings.blurStyle,
+                        engineLabel = result.engineLabel
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Frame processing failed", t)
+            } finally {
+                bitmap.recycle()
+                isProcessingFrame = false
+            }
+        }
+    }
+
+    private fun imageToBitmap(image: android.media.Image): Bitmap {
+        val plane = image.planes[0]
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        val rowPadding = rowStride - pixelStride * image.width
+        val padded = Bitmap.createBitmap(
+            image.width + rowPadding / pixelStride,
+            image.height,
+            Bitmap.Config.ARGB_8888
+        )
+        padded.copyPixelsFromBuffer(buffer)
+        return if (rowPadding == 0) {
+            padded
+        } else {
+            val cropped = Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
+            padded.recycle()
+            cropped
+        }
+    }
+
+    private fun togglePause() {
+        isPaused = !isPaused
+        if (isPaused) {
+            overlayController.clearTargets()
+            overlayController.updateTargets(
+                emptyList(),
+                currentSettings.blurStyle,
+                currentSettings.maskTint,
+                currentSettings.blurIntensity,
+                currentSettings.showIndicatorDot,
+                true
+            )
+            restoreMediaVolume()
+            ShieldRuntimeState.update {
+                it.copy(
+                    status = ShieldStatus.PAUSED,
+                    activeBlurredTargets = 0,
+                    femaleVoiceMuted = false
+                )
+            }
+        } else {
+            ShieldRuntimeState.update { it.copy(status = ShieldStatus.ACTIVE) }
+        }
+        refreshNotification()
+    }
+
+    private fun stopGuardAndSelf() {
+        stopVoiceGuardLoop()
+        try {
+            overlayController.hideAll()
+        } catch (_: Throwable) {
+        }
+        try {
+            virtualDisplay?.release()
+            virtualDisplay = null
+        } catch (_: Throwable) {
+        }
+        try {
+            imageReader?.close()
+            imageReader = null
+        } catch (_: Throwable) {
+        }
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+            mediaProjection = null
+        } catch (_: Throwable) {
+        }
+        captureThread?.quitSafely()
+        captureThread = null
+        captureHandler = null
+        ShieldRuntimeState.reset()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun getCaptureMetrics(): DisplayMetrics {
+        val metrics = DisplayMetrics()
+        val displayManager = getSystemService(DisplayManager::class.java)
+        val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val wm = getSystemService(WindowManager::class.java)
+            val bounds = wm.maximumWindowMetrics.bounds
+            metrics.widthPixels = bounds.width()
+            metrics.heightPixels = bounds.height()
+            metrics.densityDpi = resources.configuration.densityDpi
+        } else {
+            @Suppress("DEPRECATION")
+            defaultDisplay?.getRealMetrics(metrics)
+        }
+        return metrics
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Kahf Blur Shield Protection",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Ongoing offline real-time privacy blur shield"
+                setShowBadge(false)
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun refreshNotification() {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val pauseIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, PrivacyGuardService::class.java).setAction(ACTION_TOGGLE_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, PrivacyGuardService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(if (isPaused) "Kahf Blur Shield Paused" else "Kahf Blur Shield Active (Offline)")
+            .setContentText(
+                when {
+                    isPaused -> "Tap Resume to continue real-time blur protection."
+                    isVoiceMuted -> "Female voice detected — media audio muted/ducked."
+                    else -> "On-device AI monitoring screen in real time."
+                }
+            )
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .addAction(0, if (isPaused) "Resume" else "Pause", pauseIntent)
+            .addAction(0, "Stop", stopIntent)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    override fun onDestroy() {
+        stopVoiceGuardLoop()
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Throwable) {
+        }
+        settingsJob?.cancel()
+        aiEngine.close()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val TAG = "PrivacyGuardService"
+        private const val CHANNEL_ID = "veilshield_guard_channel"
+        private const val NOTIFICATION_ID = 4201
+        private const val VOICE_SAMPLE_RATE = 16000
+        private const val VOICE_FRAME_SIZE = 1024
+        private const val VOICE_RELEASE_HOLD_MS = 380L
+        private const val VOICE_NON_FEMALE_RELEASE_MS = 240L
+        private const val VOICE_ZERO_CAPTURE_PROBE_MS = 1150L
+        const val ACTION_START = "com.example.veilshield.ACTION_START"
+        const val ACTION_STOP = "com.example.veilshield.ACTION_STOP"
+        const val ACTION_TOGGLE_PAUSE = "com.example.veilshield.ACTION_TOGGLE_PAUSE"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+    }
+}
